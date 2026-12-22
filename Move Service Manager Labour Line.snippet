@@ -1,0 +1,194 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CodeSnippets xmlns="http://schemas.microsoft.com/VisualStudio/2005/CodeSnippet">
+  <CodeSnippet Format="1.0.0">
+	<Header>
+	  <Title>Move Service Manager Labour Line</Title>
+	  <Shortcut>movelabour</Shortcut>
+	  <Description>Move an unprocessed labour line to another task, with a rollback preview by default.</Description>
+	  <Author>Copilot</Author>
+	  <SnippetTypes>
+		<SnippetType>Expansion</SnippetType>
+	  </SnippetTypes>
+	</Header>
+	<Snippet>
+	  <Declarations>
+		<Literal>
+		  <ID>JobNo</ID>
+		  <ToolTip>Source job number as a quoted SQL string, for example '0000000002'.</ToolTip>
+		  <Default>NULL</Default>
+		</Literal>
+		<Literal>
+		  <ID>TaskNo</ID>
+		  <ToolTip>Source task number.</ToolTip>
+		  <Default>NULL</Default>
+		</Literal>
+		<Literal>
+		  <ID>ItemNo</ID>
+		  <ToolTip>Source labour item number.</ToolTip>
+		  <Default>NULL</Default>
+		</Literal>
+		<Literal>
+		  <ID>DestinationJobNo</ID>
+		  <ToolTip>Destination job number as a quoted SQL string.</ToolTip>
+		  <Default>NULL</Default>
+		</Literal>
+		<Literal>
+		  <ID>DestinationTaskNo</ID>
+		  <ToolTip>Destination task number.</ToolTip>
+		  <Default>NULL</Default>
+		</Literal>
+		<Literal>
+		  <ID>Commit</ID>
+		  <ToolTip>0 previews and rolls back; 1 commits.</ToolTip>
+		  <Default>0</Default>
+		</Literal>
+	  </Declarations>
+	  <Code Language="SQL"><![CDATA[USE [JiwaDemo];
+GO
+
+-- Preview first. Review linked sales, prepaid labour and billing records before committing.
+DECLARE @JobNo varchar(20) = $JobNo$;
+DECLARE @TaskNo int = $TaskNo$;
+DECLARE @ItemNo int = $ItemNo$;
+DECLARE @DestinationJobNo varchar(20) = $DestinationJobNo$;
+DECLARE @DestinationTaskNo int = $DestinationTaskNo$;
+DECLARE @Commit bit = $Commit$; -- 0 = preview; 1 = commit
+
+SET NOCOUNT ON;
+
+IF @@TRANCOUNT <> 0
+	THROW 50000, 'Run this script outside an existing transaction.', 1;
+
+SET XACT_ABORT ON;
+
+IF @JobNo IS NULL OR @TaskNo IS NULL OR @ItemNo IS NULL
+   OR @DestinationJobNo IS NULL OR @DestinationTaskNo IS NULL
+   OR @Commit IS NULL
+	THROW 50001, 'Provide all inputs and a valid commit setting.', 1;
+
+DECLARE @SourceTaskRecID char(36),
+		@LabourRecID char(36),
+		@DestinationTaskRecID char(36),
+		@MatchCount int,
+		@SourceCount bigint,
+		@SourceDistinct bigint,
+		@DestinationCount bigint,
+		@DestinationDistinct bigint,
+		@DestinationMax bigint,
+		@NewItemNo int;
+
+DECLARE @Changes table
+(
+	LabourRecID char(36),
+	OldTaskRecID char(36),
+	NewTaskRecID char(36),
+	OldItemNo int,
+	NewItemNo int
+);
+
+BEGIN TRY
+	BEGIN TRANSACTION;
+
+	SELECT @MatchCount = COUNT(*),
+		   @SourceTaskRecID = MAX(t.RecID)
+	FROM dbo.SM_Jobs AS j WITH (UPDLOCK, HOLDLOCK)
+	JOIN dbo.SM_Tasks AS t WITH (UPDLOCK, HOLDLOCK)
+		ON t.SM_Jobs_RecID = j.RecID
+	WHERE j.JobNo = @JobNo
+	  AND t.TaskNo = @TaskNo;
+
+	IF @MatchCount <> 1
+		THROW 50002, 'Source job and task must identify exactly one task.', 1;
+
+	SELECT @MatchCount = COUNT(*),
+		   @DestinationTaskRecID = MAX(t.RecID)
+	FROM dbo.SM_Jobs AS j WITH (UPDLOCK, HOLDLOCK)
+	JOIN dbo.SM_Tasks AS t WITH (UPDLOCK, HOLDLOCK)
+		ON t.SM_Jobs_RecID = j.RecID
+	WHERE j.JobNo = @DestinationJobNo
+	  AND t.TaskNo = @DestinationTaskNo;
+
+	IF @MatchCount <> 1
+		THROW 50003, 'Destination job and task must identify exactly one task.', 1;
+
+	IF @DestinationTaskRecID = @SourceTaskRecID
+		THROW 50004, 'Destination must be different from the source task.', 1;
+
+	SELECT @SourceCount = COUNT_BIG(*),
+		   @SourceDistinct = COUNT_BIG(DISTINCT ItemNo)
+	FROM dbo.SM_Labour WITH (UPDLOCK, HOLDLOCK)
+	WHERE SM_Tasks_RecID = @SourceTaskRecID;
+
+	IF @SourceCount <> @SourceDistinct
+		THROW 50005, 'Source task has duplicate labour item numbers.', 1;
+
+	SELECT @DestinationCount = COUNT_BIG(*),
+		   @DestinationDistinct = COUNT_BIG(DISTINCT ItemNo),
+		   @DestinationMax = MAX(CONVERT(bigint, ItemNo))
+	FROM dbo.SM_Labour WITH (UPDLOCK, HOLDLOCK)
+	WHERE SM_Tasks_RecID = @DestinationTaskRecID;
+
+	IF @DestinationCount <> @DestinationDistinct
+		THROW 50006, 'Destination task has duplicate labour item numbers.', 1;
+
+	IF @DestinationMax >= 2147483647
+		THROW 50007, 'Destination item number would overflow int.', 1;
+
+	-- An empty destination starts at 1.
+	SET @NewItemNo = CONVERT(int, COALESCE(@DestinationMax, 0) + 1);
+
+	SELECT @MatchCount = COUNT(*),
+		   @LabourRecID = MAX(RecID)
+	FROM dbo.SM_Labour WITH (UPDLOCK, HOLDLOCK)
+	WHERE SM_Tasks_RecID = @SourceTaskRecID
+	  AND ItemNo = @ItemNo;
+
+	IF @MatchCount <> 1
+		THROW 50008, 'Source item number must identify exactly one labour line.', 1;
+
+	IF EXISTS
+	(
+		SELECT 1
+		FROM dbo.SM_Labour WITH (UPDLOCK, HOLDLOCK)
+		WHERE RecID = @LabourRecID
+		  AND SO_Lines_RecID IS NOT NULL
+	)
+		THROW 50009, 'Cannot move a processed labour line.', 1;
+
+	UPDATE dbo.SM_Labour
+	SET SM_Tasks_RecID = @DestinationTaskRecID,
+		ItemNo = @NewItemNo
+	OUTPUT inserted.RecID, deleted.SM_Tasks_RecID, inserted.SM_Tasks_RecID,
+		   deleted.ItemNo, inserted.ItemNo
+		INTO @Changes
+	WHERE RecID = @LabourRecID;
+
+	UPDATE dbo.SM_Labour
+	SET ItemNo = ItemNo - 1
+	OUTPUT inserted.RecID, deleted.SM_Tasks_RecID, inserted.SM_Tasks_RecID,
+		   deleted.ItemNo, inserted.ItemNo
+		INTO @Changes
+	WHERE SM_Tasks_RecID = @SourceTaskRecID
+	  AND ItemNo > @ItemNo;
+
+	IF @Commit = 1
+		COMMIT TRANSACTION;
+	ELSE
+		ROLLBACK TRANSACTION;
+
+	SELECT CASE WHEN @Commit = 1 THEN 'Committed'
+				ELSE 'Preview - rolled back' END AS Result,
+		   LabourRecID, OldTaskRecID, NewTaskRecID, OldItemNo, NewItemNo
+	FROM @Changes
+	ORDER BY CASE WHEN LabourRecID = @LabourRecID THEN 0 ELSE 1 END,
+			 OldItemNo;
+END TRY
+BEGIN CATCH
+	IF XACT_STATE() <> 0
+		ROLLBACK TRANSACTION;
+	THROW;
+END CATCH;
+$end$]]></Code>
+	</Snippet>
+  </CodeSnippet>
+</CodeSnippets>
