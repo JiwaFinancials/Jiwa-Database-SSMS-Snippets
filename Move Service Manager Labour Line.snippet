@@ -43,10 +43,7 @@
 		  <Default>0</Default>
 		</Literal>
 	  </Declarations>
-	  <Code Language="SQL"><![CDATA[USE [JiwaDemo];
-GO
-
--- Preview first. Review linked sales, prepaid labour and billing records before committing.
+	  <Code Language="SQL"><![CDATA[-- Preview first. Review linked sales, prepaid labour and billing records before committing.
 DECLARE @JobNo varchar(20) = $JobNo$;
 DECLARE @TaskNo int = $TaskNo$;
 DECLARE @ItemNo int = $ItemNo$;
